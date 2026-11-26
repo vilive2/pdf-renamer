@@ -5,17 +5,17 @@ import (
 	"os"
 	"path/filepath"
 
-	"pdf-renamer/internal/extractor"
-	"pdf-renamer/internal/metadata"
-	"pdf-renamer/internal/naming"
-	"pdf-renamer/internal/renamer"
-	"pdf-renamer/internal/scanner"
+	"pdf-renamer/internal/pipeline"
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	if len(os.Args) != 2 {
-		fmt.Println("Usage: pdfrenamer <director-path>")
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, "Usage: pdfrenamer <director-path>")
+		return 1
 	}
 
 	dir := os.Args[1]
@@ -23,58 +23,89 @@ func main() {
 	info, err := os.Stat(dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	if !info.IsDir() {
 		fmt.Fprintln(os.Stderr, "Error: provided path is not a directory")
-		os.Exit(1)
+		return 1
 	}
 
-	pdfFiles, err := scanner.Scan(dir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Erro scanning directory: %v\n", err)
-		os.Exit(1)
+	// Configure the concurrent pipeline.
+	config := pipeline.Config{
+		ExtractWorkers: 4,
+		ProcessWorkers: 2,
+		RenameWorkers:  1,
+
+		PathBufferSize:    100,
+		ContentBufferSize: 10,
+		RenameBufferSize:  100,
 	}
 
-	if len(pdfFiles) == 0 {
-		fmt.Println("No PDF files found.")
-		return
-	}
+	p := pipeline.New(config)
 
-	fmt.Printf("Found %d PDF file(s):\n\n", len(pdfFiles))
+	fmt.Println("Starting PDF Renamer...")
+	fmt.Printf("Directory: %s\n", dir)
+	fmt.Printf(
+		"Workers: Extracte=%d, Process=%d, Rename=%d\n\n",
+		config.ExtractWorkers,
+		config.ProcessWorkers,
+		config.RenameWorkers,
+	)
 
-	for i, file := range pdfFiles {
-		fmt.Printf("[%d/%d] %s\n", i+1, len(pdfFiles), file)
+	// Execute the concurrent pipeline.
+	results, scanErr := p.Run(dir)
 
-		text, err := extractor.ExtractText(file)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, " Extraction failed: %v\n\n", err)
+	// Display individual results.
+	var succeeded int
+	var failed int
+
+	for _, result := range results {
+		if result.Err != nil {
+			failed++
+
+			fmt.Printf(
+				"[ERROR] %s: %v\n",
+				filepath.Base(result.SourcePath),
+				result.Err,
+			)
+
 			continue
 		}
 
-		doc := metadata.Extract(text)
+		succeeded++
 
-		newFilename := naming.Generate(doc, file)
+		if filepath.Clean(result.SourcePath) == filepath.Clean(result.NewPath) {
+			fmt.Printf(
+				"[SKIPPED] %s (no changes required)\n",
+				filepath.Base(result.SourcePath),
+			)
 
-		newPath, err := renamer.Rename(file, newFilename)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  Rename failed: %v\n\n", err)
 			continue
 		}
 
-		if newPath == file {
-			fmt.Println("  No changes required.")
-			continue
-		}
-
-		fmt.Printf("  Renamed successfully:\n")
-		fmt.Printf("  Old: %s\n", filepath.Base(file))
-		fmt.Printf("  New: %s\n\n", filepath.Base(newPath))
-
-		// fmt.Printf("  Type:    %s\n", doc.Type)
-		// fmt.Printf("  Title:   %s\n", doc.Title)
-		// fmt.Printf("  Authors: %s\n", doc.Authors)
-		// fmt.Printf("  Year:    %s\n\n", doc.Year)
+		fmt.Printf(
+			"[RENAMED] %s -> %s\n",
+			filepath.Base(result.SourcePath),
+			filepath.Base(result.NewPath),
+		)
 	}
+
+	// Display scanning errors, if any.
+	if scanErr != nil {
+		failed++
+		fmt.Fprintf(os.Stderr, "\n[SCAN ERROR] %v\n", scanErr)
+	}
+
+	// Print summary.
+	fmt.Println("\n========== Summary ==========")
+	fmt.Printf("Successfully processed: %d\n", succeeded)
+	fmt.Printf("Failed:                 %d\n", failed)
+	fmt.Printf("Total results:          %d\n", len(results))
+
+	if scanErr != nil || failed > 0 {
+		return 1
+	}
+
+	return 0
 }
