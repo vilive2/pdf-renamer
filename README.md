@@ -1,43 +1,79 @@
 # PDF Renamer
 
-A command-line tool written in Go that automatically renames PDF books and research papers using information extracted from their contents.
+A concurrent command-line application written in Go that automatically renames PDF files using metadata extracted from their contents.
 
-The application scans a directory for PDF files, extracts selectable text, identifies document metadata, generates a consistent filename, and safely renames the file without overwriting an existing file.
+PDF Renamer scans a directory for PDF files, extracts selectable text using Poppler's `pdftotext`, identifies document metadata, generates a consistent filename, and safely renames the file.
 
 ## Features
 
-- Scans a directory for PDF files (case-insensitive `.pdf` extension).
-- Extracts selectable PDF text using Poppler's `pdftotext` command.
-- Attempts to identify:
+- Scans a directory for PDF files (non-recursive).
+- Extracts selectable PDF text using Poppler's `pdftotext`.
+- Uses heuristic-based extraction to identify:
   - Document title
-  - Author(s)
+  - Authors
   - Publication year
-  - Document type (book, research paper, or unknown)
-- Generates filenames in the following format:
+  - Document type (Book, Research Paper, or Unknown)
+- Generates sanitized filenames from the extracted metadata.
+- Handles filename collisions without overwriting existing files.
+- Processes PDFs concurrently using configurable worker pools and Go channels.
+- Continues processing other files when an individual PDF fails.
+- Uses bounded channels to apply backpressure between pipeline stages.
 
-  ```text
-  <Year> - <Title> - <Authors>.pdf
-  ```
+## How it works
 
-- Sanitizes filenames by removing characters that are invalid on common filesystems.
-- Handles filename collisions by adding a numeric suffix, for example:
-  `2024 - Example Title - Author (1).pdf`.
-- Avoids overwriting existing files.
-- Uses Go's standard library for application code; no third-party Go modules are required.
+The application uses a concurrent producer-consumer pipeline:
+
+```text
+                 Scanner
+                    |
+                pathBuffer
+                    |
+          +---------+---------+
+          |         |         |
+       Extractor Extractor Extractor ... (N workers)
+          |         |         |
+          +---------+---------+
+                    |
+               contentBuffer
+                    |
+          +---------+---------+
+          |         |         |
+        Processor Processor Processor ... (N workers)
+          |         |         |
+          +---------+---------+
+                    |
+               renameBuffer
+                    |
+                 Renamer
+                    |
+               resultBuffer
+                    |
+              Result collector
+```
+
+### Pipeline stages
+
+1. **Scanner:** Streams PDF paths from the target directory.
+2. **Extractor workers:** Run `pdftotext` to extract text from each PDF.
+3. **Processing workers:** Extract metadata and generate the destination filename.
+4. **Renamer workers:** Rename files using collision-safe filesystem operations.
+5. **Result collector:** Collects successful operations and per-file errors.
+
+The stages communicate through buffered Go channels. Worker pools are coordinated with `sync.WaitGroup`, and channels are closed after their producers have completed.
 
 ## Requirements
 
-- Go (1.XX or later)
+- Go
 - Poppler utilities (`pdftotext`)
 
-### Install Poppler on Ubuntu
+### Install Poppler on Ubuntu/Debian
 
 ```bash
 sudo apt update
 sudo apt install poppler-utils
 ```
 
-Check that `pdftotext` is available:
+Verify the installation:
 
 ```bash
 pdftotext -v
@@ -45,14 +81,14 @@ pdftotext -v
 
 ## Build
 
-Clone the repository and move into the project directory:
+Clone the repository:
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/vilive2/pdf-renamer.git
 cd pdf-renamer
 ```
 
-Build the CLI:
+Build the application:
 
 ```bash
 go build -o pdfrenamer ./cmd/pdfrenamer
@@ -60,17 +96,72 @@ go build -o pdfrenamer ./cmd/pdfrenamer
 
 ## Usage
 
-Run the application by passing the directory containing your PDF files:
+Pass the directory containing PDFs as the command-line argument:
 
 ```bash
 ./pdfrenamer /path/to/pdf-directory
 ```
 
-The current scanner processes PDF files directly inside the specified directory. It does not scan subdirectories.
+The application prints each successful rename, skipped file, or processing error, followed by a summary.
 
-**Important:** The current version renames files in place. Test it on a copy of your PDFs before using it on your original collection.
+**Note:** The application renames files in place. Test it on a copy of your PDF directory before using it on your original files.
 
-## Project Structure
+## Worker configuration
+
+Worker counts and channel capacities are configured in `cmd/pdfrenamer/main.go`.
+
+Example configuration:
+
+```go
+config := pipeline.Config{
+    ExtractWorkers: 8,
+    ProcessWorkers: 2,
+    RenameWorkers:  1,
+
+    PathBufferSize:    100,
+    ContentBufferSize: 10,
+    RenameBufferSize:  100,
+}
+```
+
+The worker counts can be adjusted according to the machine, PDF sizes, storage performance, and workload. The configuration above is the fastest of the configurations tested so far in the benchmark below; it is not guaranteed to be optimal on every system.
+
+## Performance benchmark
+
+The following configurations were tested:
+
+| Configuration | Extract workers | Process workers | Rename workers | Time | Speedup | Time reduction |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 1 | 1 | 1 | 135.28 s | 1.00x | — |
+| B | 2 | 2 | 1 | 68.14 s | 1.99x | 49.6% |
+| C | 4 | 2 | 1 | 41.18 s | 3.29x | 69.6% |
+| D | 8 | 2 | 1 | 37.01 s | 3.65x | 72.7% |
+
+The fastest tested configuration (8 extraction, 2 processing, and 1 renaming worker) completed in **37.01 seconds**, compared with **135.28 seconds** for the 1/1/1 baseline. This is approximately **3.65x speedup** and **72.7% lower elapsed time**.
+
+Measured maximum resident memory was similar across these runs:
+
+| Configuration | Maximum RAM |
+|---|---:|
+| A | 39,072 KB |
+| B | 39,284 KB |
+| C | 39,148 KB |
+| D | 38,600 KB |
+
+These are measurements from one test workload and machine. Results will vary with PDF sizes, storage, CPU, available memory, and system load. The 8-worker configuration was the fastest among the configurations tested, but further testing is needed to determine the best setting for other workloads.
+
+### Benchmark methodology
+
+Each configuration should be run against a fresh copy of the same original PDF dataset. Example:
+
+```bash
+/usr/bin/time -f "Elapsed: %e seconds | Max RAM: %M KB" \
+    ./pdfrenamer /path/to/fresh-pdf-copy
+```
+
+Repeat each configuration multiple times and compare median elapsed time for more reliable results.
+
+## Project structure
 
 ```text
 pdf-renamer/
@@ -78,8 +169,6 @@ pdf-renamer/
 │   └── pdfrenamer/
 │       └── main.go
 ├── internal/
-│   ├── scanner/
-│   │   └── scanner.go
 │   ├── extractor/
 │   │   └── pdf.go
 │   ├── metadata/
@@ -90,33 +179,19 @@ pdf-renamer/
 │   │   ├── classify.go
 │   │   └── extract.go
 │   ├── naming/
-│   │   ├── naming.go
-│   │   └── naming_test.go
-│   └── renamer/
-│       ├── renamer.go
-│       └── renamer_test.go
+│   │   └── naming.go
+│   ├── pipeline/
+│   │   └── pipeline.go
+│   ├── renamer/
+│   │   └── renamer.go
+│   └── scanner/
+│       └── scanner.go
 └── go.mod
 ```
 
-## How It Works
+## Development and testing
 
-1. **Scan:** Read the target directory and collect PDF files.
-2. **Extract:** Run `pdftotext` to obtain the document's selectable text. Each extraction has a timeout.
-3. **Analyze:** Apply heuristic rules to estimate the title, authors, year, and document type.
-4. **Generate:** Build and sanitize a filename from the extracted metadata.
-5. **Rename:** Create the destination without replacing an existing file. If the name is already taken, try a numbered suffix.
-
-## Limitations
-
-- **No OCR:** Scanned/image-only PDFs without a selectable text layer are not supported.
-- **Heuristic metadata extraction:** PDF layouts vary widely. The detected title, authors, year, and document type may be incomplete or incorrect.
-- **Non-recursive scan:** Only PDFs directly inside the supplied directory are processed.
-- **External executable:** `pdftotext` must be installed and available in `PATH`.
-- **Platform considerations:** The current safe-renaming implementation uses filesystem hard links. It is intended for filesystems that support hard links; it does not silently fall back to an overwrite-prone rename operation.
-
-## Development
-
-Format the Go source:
+Format the code:
 
 ```bash
 gofmt -w .
@@ -125,7 +200,13 @@ gofmt -w .
 Run tests:
 
 ```bash
-go test -v ./...
+go test ./...
+```
+
+Run the race detector:
+
+```bash
+go test -race ./...
 ```
 
 Run static analysis:
@@ -137,9 +218,18 @@ go vet ./...
 Build:
 
 ```bash
-go build -o pdfrenamer ./cmd/pdfrenamer
+go build ./...
 ```
+
+## Limitations
+
+- Scans only the specified directory; it does not recursively scan subdirectories.
+- Extracts selectable text only. Scanned/image-only PDFs require OCR and are not supported.
+- Metadata extraction is heuristic-based, so titles, authors, years, and document types may not always be identified correctly.
+- Requires Poppler's `pdftotext` executable.
+- Safe renaming uses filesystem hard links and therefore requires hard-link support on the filesystem.
+- Benchmark results depend on the test dataset and machine.
 
 ## License
 
-No license has been specified yet. Add a `LICENSE` file before distributing or accepting contributions.
+No license has been specified yet.
