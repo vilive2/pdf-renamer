@@ -1,0 +1,13 @@
+
+{
+    "workers": {
+        "extract": 8,
+        "process": 2,
+        "rename": 1
+    },
+    "buffers": {
+        "path": 100,
+        "content": 10,
+        "rename": 100
+    }
+}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"pdf-renamer/internal/config"
 	"pdf-renamer/internal/pipeline"
 )
 
@@ -14,7 +15,7 @@ func main() {
 
 func run() int {
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "Usage: pdfrenamer <director-path>")
+		fmt.Fprintln(os.Stderr, "Usage: pdfrenamer <directory-path>")
 		return 1
 	}
 
@@ -22,7 +23,7 @@ func run() int {
 
 	info, err := os.Stat(dir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error accessing directory: %v\n", err)
 		return 1
 	}
 
@@ -31,73 +32,76 @@ func run() int {
 		return 1
 	}
 
-	// Configure the concurrent pipeline.
-	config := pipeline.Config{
-		ExtractWorkers: 4,
-		ProcessWorkers: 2,
-		RenameWorkers:  1,
-
-		PathBufferSize:    100,
-		ContentBufferSize: 10,
-		RenameBufferSize:  100,
+	// Load configuration from the current working directory.
+	cfg, err := config.Load("config.json")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
+		return 1
 	}
 
-	p := pipeline.New(config)
+	// Map application configuration to pipeline configuration.
+	pipelineConfig := pipeline.Config{
+		ExtractWorkers: cfg.Workers.Extract,
+		ProcessWorkers: cfg.Workers.Process,
+		RenameWorkers:  cfg.Workers.Rename,
+
+		PathBufferSize:    cfg.Buffers.Path,
+		ContentBufferSize: cfg.Buffers.Content,
+		RenameBufferSize:  cfg.Buffers.Rename,
+	}
+
+	p := pipeline.New(pipelineConfig)
 
 	fmt.Println("Starting PDF Renamer...")
 	fmt.Printf("Directory: %s\n", dir)
+	fmt.Printf("Configuration: config.json\n")
 	fmt.Printf(
-		"Workers: Extracte=%d, Process=%d, Rename=%d\n\n",
-		config.ExtractWorkers,
-		config.ProcessWorkers,
-		config.RenameWorkers,
+		"Workers: Extract=%d, Process=%d, Rename=%d\n",
+		pipelineConfig.ExtractWorkers,
+		pipelineConfig.ProcessWorkers,
+		pipelineConfig.RenameWorkers,
+	)
+	fmt.Printf(
+		"Buffers: Path=%d, Content=%d, Rename=%d\n\n",
+		pipelineConfig.PathBufferSize,
+		pipelineConfig.ContentBufferSize,
+		pipelineConfig.RenameBufferSize,
 	)
 
-	// Execute the concurrent pipeline.
 	results, scanErr := p.Run(dir)
 
-	// Display individual results.
 	var succeeded int
 	var failed int
 
 	for _, result := range results {
 		if result.Err != nil {
 			failed++
-
 			fmt.Printf(
 				"[ERROR] %s: %v\n",
 				filepath.Base(result.SourcePath),
 				result.Err,
 			)
-
 			continue
 		}
 
 		succeeded++
 
 		if filepath.Clean(result.SourcePath) == filepath.Clean(result.NewPath) {
-			fmt.Printf(
-				"[SKIPPED] %s (no changes required)\n",
-				filepath.Base(result.SourcePath),
-			)
-
+			fmt.Printf("[SKIPPED] %s (no changes required)\n",
+				filepath.Base(result.SourcePath))
 			continue
 		}
 
-		fmt.Printf(
-			"[RENAMED] %s -> %s\n",
+		fmt.Printf("[RENAMED] %s -> %s\n",
 			filepath.Base(result.SourcePath),
-			filepath.Base(result.NewPath),
-		)
+			filepath.Base(result.NewPath))
 	}
 
-	// Display scanning errors, if any.
 	if scanErr != nil {
 		failed++
 		fmt.Fprintf(os.Stderr, "\n[SCAN ERROR] %v\n", scanErr)
 	}
 
-	// Print summary.
 	fmt.Println("\n========== Summary ==========")
 	fmt.Printf("Successfully processed: %d\n", succeeded)
 	fmt.Printf("Failed:                 %d\n", failed)
