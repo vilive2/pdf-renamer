@@ -40,11 +40,15 @@ type Config struct {
 	PathBufferSize    int
 	ContentBufferSize int
 	RenameBufferSize  int
+
+	MaxPages int
 }
 
 // Pipeline holds the channels connecting all processing stages.
 type Pipeline struct {
 	config Config
+
+	metadataProvider metadata.Provider
 
 	pathBuffer    chan string
 	contentBuffer chan PDFContent
@@ -53,7 +57,7 @@ type Pipeline struct {
 }
 
 // New creates a pipeline with the supplied configuration.
-func New(config Config) *Pipeline {
+func New(config Config, provider metadata.Provider) *Pipeline {
 	if config.ExtractWorkers <= 0 {
 		config.ExtractWorkers = 4
 	}
@@ -79,11 +83,12 @@ func New(config Config) *Pipeline {
 	}
 
 	return &Pipeline{
-		config:        config,
-		pathBuffer:    make(chan string, config.PathBufferSize),
-		contentBuffer: make(chan PDFContent, config.ContentBufferSize),
-		renameBuffer:  make(chan RenameJob, config.RenameBufferSize),
-		resultBuffer:  make(chan Result, config.RenameBufferSize),
+		config:           config,
+		metadataProvider: provider,
+		pathBuffer:       make(chan string, config.PathBufferSize),
+		contentBuffer:    make(chan PDFContent, config.ContentBufferSize),
+		renameBuffer:     make(chan RenameJob, config.RenameBufferSize),
+		resultBuffer:     make(chan Result, config.RenameBufferSize),
 	}
 }
 
@@ -103,7 +108,7 @@ func (p *Pipeline) scan(dir string) error {
 // and sends the results to contentBuffer.
 func (p *Pipeline) extractWorker() {
 	for path := range p.pathBuffer {
-		text, err := extractor.ExtractText(path)
+		text, err := extractor.ExtractText(path, p.config.MaxPages)
 
 		if err != nil {
 			p.resultBuffer <- Result{
@@ -144,7 +149,14 @@ func (p *Pipeline) startExtractors() {
 // generates metadata, and prepares rename jobs.
 func (p *Pipeline) processWorker() {
 	for content := range p.contentBuffer {
-		doc := metadata.Extract(content.Text)
+		doc, err := p.metadataProvider.Extract(content.Text)
+		if err != nil {
+			p.resultBuffer <- Result{
+				SourcePath: content.Path,
+				Err:        fmt.Errorf("extracting metadata: %w", err),
+			}
+			continue
+		}
 
 		newFilename := naming.Generate(doc, content.Path)
 

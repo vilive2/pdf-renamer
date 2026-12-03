@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"pdf-renamer/internal/config"
+	"pdf-renamer/internal/metadata"
+	"pdf-renamer/internal/metadata/api"
 	"pdf-renamer/internal/pipeline"
 )
 
@@ -39,6 +42,12 @@ func run() int {
 		return 1
 	}
 
+	metadataProvider, err := createMetadataProvider(cfg.Metadata)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing metadata provider: %v\n", err)
+		return 1
+	}
+
 	// Map application configuration to pipeline configuration.
 	pipelineConfig := pipeline.Config{
 		ExtractWorkers: cfg.Workers.Extract,
@@ -48,9 +57,11 @@ func run() int {
 		PathBufferSize:    cfg.Buffers.Path,
 		ContentBufferSize: cfg.Buffers.Content,
 		RenameBufferSize:  cfg.Buffers.Rename,
+
+		MaxPages: cfg.Extraction.MaxPages,
 	}
 
-	p := pipeline.New(pipelineConfig)
+	p := pipeline.New(pipelineConfig, metadataProvider)
 
 	fmt.Println("Starting PDF Renamer...")
 	fmt.Printf("Directory: %s\n", dir)
@@ -67,6 +78,7 @@ func run() int {
 		pipelineConfig.ContentBufferSize,
 		pipelineConfig.RenameBufferSize,
 	)
+	fmt.Printf("Maximum pages per PDF: %d\n", pipelineConfig.MaxPages)
 
 	results, scanErr := p.Run(dir)
 
@@ -112,4 +124,65 @@ func run() int {
 	}
 
 	return 0
+}
+
+func createMetadataProvider(
+	cfg config.MetadataConfig,
+) (metadata.Provider, error) {
+	heuristic := metadata.NewHeuristicProvider()
+
+	if cfg.Provider == "heuristic" {
+		return heuristic, nil
+	}
+
+	var apiKey string
+
+	switch cfg.Provider {
+	case "gemini":
+		apiKey = os.Getenv("GEMINI_API_KEY")
+	case "openai":
+		apiKey = os.Getenv("OPENAI_API_KEY")
+	default:
+		return nil, fmt.Errorf("unsupported metadata provider: %s", cfg.Provider)
+	}
+
+	// Missing credentials should not prevent PDF processing.
+	if apiKey == "" {
+		fmt.Fprintf(
+			os.Stderr,
+			"Warning: API key for %s is missing. Using heuristic extraction.\n",
+			cfg.Provider,
+		)
+		return heuristic, nil
+	}
+
+	client, err := api.NewClient(
+		time.Duration(cfg.API.TimeoutSeconds) * time.Second,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var apiProvider metadata.Provider
+
+	switch cfg.Provider {
+	case "gemini":
+		apiProvider, err = api.NewGeminiProvider(
+			client,
+			apiKey,
+			cfg.API.Model,
+		)
+	case "openai":
+		apiProvider, err = api.NewOpenAIProvider(
+			client,
+			apiKey,
+			cfg.API.Model,
+		)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return metadata.NewFallbackProvider(apiProvider, heuristic), nil
 }

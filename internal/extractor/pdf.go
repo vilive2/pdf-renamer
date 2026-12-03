@@ -4,24 +4,30 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const extractionTimeout = 30 * time.Second
 
-func ExtractText(pdfPath string) (string, error) {
+func ExtractText(pdfPath string, maxPages int) (string, error) {
+	if maxPages <= 0 {
+		return "", fmt.Errorf("maximum pages must be greater than zero")
+	}
+
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
-		extractionTimeout,
+		30*time.Second,
 	)
 	defer cancel()
 
 	cmd := exec.CommandContext(
 		ctx,
 		"pdftotext",
-		"-enc",
-		"UTF-8",
+		"-f", "1",
+		"-l", strconv.Itoa(maxPages),
+		"-enc", "UTF-8",
 		pdfPath,
 		"-",
 	)

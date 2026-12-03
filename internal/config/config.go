@@ -7,8 +7,14 @@ import (
 )
 
 type Config struct {
-	Workers WorkerConfig `json:"workers"`
-	Buffers BufferConfig `json:"buffers"`
+	Workers    WorkerConfig     `json:"workers"`
+	Buffers    BufferConfig     `json:"buffers"`
+	Extraction ExtractionConfig `json:"extraction"`
+	Metadata   MetadataConfig   `json:"metadata"`
+}
+
+type ExtractionConfig struct {
+	MaxPages int `json:"max_pages"`
 }
 
 type WorkerConfig struct {
@@ -21,6 +27,16 @@ type BufferConfig struct {
 	Path    int `json:"path"`
 	Content int `json:"content"`
 	Rename  int `json:"rename"`
+}
+
+type MetadataConfig struct {
+	Provider string    `json:"provider"`
+	API      APIConfig `json:"api"`
+}
+
+type APIConfig struct {
+	Model          string `json:"model"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
 }
 
 func Load(path string) (Config, error) {
@@ -43,6 +59,10 @@ func Load(path string) (Config, error) {
 }
 
 func (c Config) Validate() error {
+	if c.Extraction.MaxPages <= 0 {
+		return fmt.Errorf("extraction.max_pages must be greater than zero")
+	}
+
 	if c.Workers.Extract <= 0 {
 		return fmt.Errorf("workers.extract must be greater than zero")
 	}
@@ -65,6 +85,27 @@ func (c Config) Validate() error {
 
 	if c.Buffers.Rename <= 0 {
 		return fmt.Errorf("buffers.rename must be greater than zero")
+	}
+
+	switch c.Metadata.Provider {
+	case "heuristic":
+		// No API configuration required.
+
+	case "gemini", "openai":
+		if c.Metadata.API.Model == "" {
+			return fmt.Errorf("metadata.api.model is required for provider %q",
+				c.Metadata.Provider)
+		}
+
+		if c.Metadata.API.TimeoutSeconds <= 0 {
+			return fmt.Errorf("metadata.api.timeout_seconds must be greater than zero")
+		}
+
+	default:
+		return fmt.Errorf(
+			"unsupported metadata provider %q: use heuristic, gemini, or openai",
+			c.Metadata.Provider,
+		)
 	}
 
 	return nil
